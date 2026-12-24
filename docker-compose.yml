@@ -1,89 +1,159 @@
-version: "3.2"
+name: air-kafka
+
+x-kafka-common: &kafka-common
+  image: confluentinc/cp-enterprise-kafka:${CP_VERSION}
+  restart: unless-stopped
+  depends_on:
+    zookeeper:
+      condition: service_healthy
+  healthcheck:
+    test: ["CMD-SHELL", "kafka-broker-api-versions --bootstrap-server localhost:9092 >/dev/null 2>&1"]
+    interval: 15s
+    timeout: 10s
+    retries: 12
+    start_period: 30s
+  mem_limit: ${KAFKA_MEM_LIMIT}
+  memswap_limit: ${KAFKA_MEM_LIMIT}
+  cpus: ${KAFKA_CPUS}
+  networks:
+    - banknet
+
+x-kafka-env: &kafka-env
+  KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+  KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT
+  KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+  KAFKA_HEAP_OPTS: "-Xms${KAFKA_HEAP} -Xmx${KAFKA_HEAP}"
+  KAFKA_DEFAULT_REPLICATION_FACTOR: ${KAFKA_REPLICATION_FACTOR}
+  KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: ${KAFKA_REPLICATION_FACTOR}
+  KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: ${KAFKA_REPLICATION_FACTOR}
+  KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+  KAFKA_MIN_INSYNC_REPLICAS: 1
+  KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+  KAFKA_LOG_RETENTION_HOURS: ${KAFKA_LOG_RETENTION_HOURS}
+  KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+  KAFKA_DELETE_TOPIC_ENABLE: "true"
+  KAFKA_METRIC_REPORTERS: ""
+  KAFKA_CONFLUENT_SUPPORT_METRICS_ENABLE: "false"
+
 services:
   zookeeper:
-    image: confluentinc/cp-zookeeper:7.0.9
+    image: confluentinc/cp-zookeeper:${CP_VERSION}
     container_name: zookeeper
+    restart: unless-stopped
     ports:
-      - "2181:2181"
+      - "${ZOOKEEPER_HOST_PORT}:2181"
     environment:
       ZOOKEEPER_CLIENT_PORT: 2181
       ZOOKEEPER_TICK_TIME: 2000
-    networks:
-      - banknet
-
-  kafka-ui:
-    image: provectuslabs/kafka-ui
-    container_name: kafka-ui
-    ports:
-      - "8888:8080"
-    depends_on:
-      - kafka1
-      - kafka2
-    links:
-      - kafka1
-      - kafka2
-    environment:
-      KAFKA_CLUSTERS_0_NAME: local
-      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka1:9092 kafka2:9093
+      KAFKA_HEAP_OPTS: "-Xms${ZOOKEEPER_HEAP} -Xmx${ZOOKEEPER_HEAP}"
+    volumes:
+      - zookeeper-data:/var/lib/zookeeper/data
+      - zookeeper-log:/var/lib/zookeeper/log
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'echo > /dev/tcp/localhost/2181'"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+    mem_limit: ${ZOOKEEPER_MEM_LIMIT}
+    memswap_limit: ${ZOOKEEPER_MEM_LIMIT}
+    cpus: ${ZOOKEEPER_CPUS}
     networks:
       - banknet
 
   kafka1:
-    image: confluentinc/cp-enterprise-kafka:7.0.9
+    <<: *kafka-common
     container_name: kafka1
     ports:
-      - "9092:9092"
-      - "29092:29092"
+      - "${KAFKA1_HOST_PORT}:${KAFKA1_HOST_PORT}"
     environment:
-      KAFKA_ADVERTISED_HOST_NAME: kafka1
+      <<: *kafka-env
       KAFKA_BROKER_ID: 850
-      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
-      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka1:9092,PLAINTEXT_HOST://kafka1:29092
-      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
-      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
-      KAFKA_CREATE_TOPICS: "telegram:3:1, alert:3:1, lake:3:1"
-      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
-      KAFKA_LOG_RETENTION_HOURS: 336 # 2 weeks
-      KAFKA_HEAP_OPTS: "-Xmx1g -Xms4g"
-      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
-      KAFKA_DELETE_TOPIC_ENABLE: "true"
-      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
-      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
-      KAFKA_LOG_DIRS: ~/volumes/kafka1/logs
+      KAFKA_LISTENERS: INTERNAL://0.0.0.0:9092,EXTERNAL://0.0.0.0:${KAFKA1_HOST_PORT}
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka1:9092,EXTERNAL://${HOST_NAME}:${KAFKA1_HOST_PORT}
     volumes:
-      - /var/run/docker.sock:/var/run/docker.sock
-      - ~/volumes/kafka1/850:/kafka
+      - kafka1-data:/var/lib/kafka/data
+
+  kafka2:
+    <<: *kafka-common
+    container_name: kafka2
+    ports:
+      - "${KAFKA2_HOST_PORT}:${KAFKA2_HOST_PORT}"
+    environment:
+      <<: *kafka-env
+      KAFKA_BROKER_ID: 950
+      KAFKA_LISTENERS: INTERNAL://0.0.0.0:9092,EXTERNAL://0.0.0.0:${KAFKA2_HOST_PORT}
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka2:9092,EXTERNAL://${HOST_NAME}:${KAFKA2_HOST_PORT}
+    volumes:
+      - kafka2-data:/var/lib/kafka/data
+
+  # One-shot job: creates the topics listed in KAFKA_TOPICS, then exits.
+  kafka-init:
+    image: confluentinc/cp-enterprise-kafka:${CP_VERSION}
+    container_name: kafka-init
+    restart: "no"
+    depends_on:
+      kafka1:
+        condition: service_healthy
+      kafka2:
+        condition: service_healthy
+    environment:
+      KAFKA_TOPICS: ${KAFKA_TOPICS}
+      KAFKA_TOPIC_PARTITIONS: ${KAFKA_TOPIC_PARTITIONS}
+      KAFKA_REPLICATION_FACTOR: ${KAFKA_REPLICATION_FACTOR}
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        set -e
+        for topic in $${KAFKA_TOPICS//,/ }; do
+          kafka-topics --bootstrap-server kafka1:9092,kafka2:9092 \
+            --create --if-not-exists --topic "$$topic" \
+            --partitions "$$KAFKA_TOPIC_PARTITIONS" \
+            --replication-factor "$$KAFKA_REPLICATION_FACTOR"
+        done
+    mem_limit: ${KAFKA_INIT_MEM_LIMIT}
+    memswap_limit: ${KAFKA_INIT_MEM_LIMIT}
+    cpus: ${KAFKA_INIT_CPUS}
     networks:
       - banknet
 
-  kafka2:
-    image: confluentinc/cp-enterprise-kafka:7.0.9
-    container_name: kafka2
+  kafka-ui:
+    image: provectuslabs/kafka-ui:${KAFKA_UI_VERSION}
+    container_name: kafka-ui
+    restart: unless-stopped
     ports:
-      - "9093:9092"
-      - "29093:29092"
+      - "${KAFKA_UI_HOST_PORT}:8080"
+    depends_on:
+      kafka1:
+        condition: service_healthy
+      kafka2:
+        condition: service_healthy
     environment:
-      KAFKA_ADVERTISED_HOST_NAME: kafka2
-      KAFKA_BROKER_ID: 950
-      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
-      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka2:9093,PLAINTEXT_HOST://kafka2:29093
-      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
-      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
-      KAFKA_LOG_RETENTION_HOURS: 336 # 2 weeks
-      KAFKA_HEAP_OPTS: "-Xmx1g -Xms2g"
-      KAFKA_CREATE_TOPICS: "telegram:3:1, alert:3:1, lake:3:1"
-      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
-      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
-      KAFKA_DELETE_TOPIC_ENABLE: "true"
-      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
-      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
-      KAFKA_LOG_DIRS: ~/volumes/kafka2/logs
-    volumes:
-      - /var/run/docker.sock:/var/run/docker.sock
-      - ~/volumes/kafka2/950:/kafka
+      KAFKA_CLUSTERS_0_NAME: local
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka1:9092,kafka2:9092
+      KAFKA_CLUSTERS_0_ZOOKEEPER: zookeeper:2181
+      AUTH_TYPE: LOGIN_FORM
+      SPRING_SECURITY_USER_NAME: ${KAFKA_UI_USER}
+      SPRING_SECURITY_USER_PASSWORD: ${KAFKA_UI_PASSWORD}
+      JAVA_OPTS: "-Xms${KAFKA_UI_HEAP} -Xmx${KAFKA_UI_HEAP}"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://localhost:8080/actuator/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+    mem_limit: ${KAFKA_UI_MEM_LIMIT}
+    memswap_limit: ${KAFKA_UI_MEM_LIMIT}
+    cpus: ${KAFKA_UI_CPUS}
     networks:
       - banknet
- 
+
+volumes:
+  zookeeper-data:
+  zookeeper-log:
+  kafka1-data:
+  kafka2-data:
+
 networks:
   banknet:
     driver: bridge

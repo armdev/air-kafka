@@ -1,3 +1,3 @@
 #!/bin/bash
-
-docker compose --file docker-compose.yml --compatibility up -d --build
+# Kept for backwards compatibility - same as `make up`.
+cd "$(dirname "$0")" && exec make up
